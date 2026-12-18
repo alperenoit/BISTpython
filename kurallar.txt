@@ -1,0 +1,30 @@
+Tablodaki metrikleri okurken en sık yapılan amatör hata, sadece "Beklenen (%)" sütununa bakıp en yüksek rakama parayı yatırmaktır. Profesyonel bir algoritmik trade (quant) mantığında ise filtreleme sondan başa doğru, yani geçmiş güvenilirlikten anlık sinyale doğru bir huni (funnel) şeklinde yapılır.
+
+Gerçek parayla işleme girerken uygulaman gereken 4 aşamalı elek sistemi şudur:
+
+1. Matematiksel Kanıt Eleği (IC ve Spread)
+Bir hissede alım yapmadan önce modelin o hisseyi geçmişte "anlayıp anlamadığına" bakmalısın.
+
+IC Skoru > 0.05 olmalı: Eğer skor sıfıra yakın veya negatifse, model o hissenin hareketlerini tamamen yanlış öğrenmiş demektir. IC skoru 0.05'in altındaysa sağdaki tahminin hiçbir matematiksel temeli yoktur, o hisseyi direkt ele.
+
+Spread (%) > 0 olmalı: Modelin "Al" dediği zamanlardaki getirisi, "Alma" dediği zamanlardan yüksek olmak zorundadır. Spread eksiyse, algoritma o tahtada tesadüfen para kazanmıştır.
+
+2. Ticari Başarı Eleği (Mod/B&H ve Maruziyet)
+Modelin tahminleri tutarlı (IC yüksek) olabilir ama komisyonları çıkınca gerçekten para kazandırıyor mu?
+
+Model Getirisi > B&H Getirisi: İlk rakamın (Model PnL), ikinci rakamı (Buy & Hold) geçmesi veya kafa kafaya olması gerekir. Eğer B&H %400, model %150 ise; algoritma o hissede doğru çalışmıyor veya çok fazla gereksiz işlem (komisyon israfı) yapıyor demektir.
+
+Maruziyet (Exposure) Denge Kontrolü: Maruziyet %95 ise, algoritma aslında bir "Zamanlama" yapmıyor, hisseyi alıp 4 yıl beklemiştir. %30 ile %70 arası maruziyetle B&H'yi yenen bir model, doğru yerlerde nakte geçip doğru yerlerde riske giren gerçek bir avcıdır.
+
+3. Fırsat Büyüklüğü (Fark ve Sinyal)
+Hisse geçmiş testleri geçtiyse, ancak o zaman bugünkü sinyale bakmaya hak kazanır.
+
+Sinyal 🟢 ve Fark (%) Yüksek Olmalı: "Beklenen" getirinin pozitif olması yetmez. Önemli olan "Fark (%)" sütunudur. Hissenin ortalama getirisi zaten %3 ise ve model %3.2 bekliyorsa bu zayıf bir sinyaldir. Farkın en az +%1.5 veya +%2 üzerinde olması, modelin o hissede normalin dışında, agresif bir yükseliş potansiyeli yakaladığını gösterir.
+
+4. Son Güvenlik Sübabı (Haber)
+Makine kapanış fiyatlarına ve teknik verilere bakar, ancak piyasa haberle açılır.
+
+Haber Sütunu Çelişmemeli: İlk 3 şartı sağlayan muazzam bir "Pozitif 🟢" sinyalin var. Ancak Haber sütunu "Negatif 🔴" diyor. Bu durum; dün gece şirketin CEO'sunun istifa ettiği, kötü bir KAP haberi geldiği veya fabrikanın yandığı anlamına gelebilir. Model henüz bu veriyi fiyat grafiğinde göremediği için alım önerir. Haber sütunu kırmızıyken teknik sinyale uyulmaz.
+
+Mükemmel İşlem Kurulumu (Özet):
+IC Skoru 0.08, Spread +%3, Mod/B&H oranı B&H'yi geçmiş, Maruziyeti %50, Fark sütunu +%4, Sinyali Pozitif 🟢 ve Haberi Nötr/Pozitif olan bir hisse, Quant standartlarında tetiğe basılacak (Long pozisyon açılacak) kusursuz bir senaryodur.
