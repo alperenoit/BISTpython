@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+veri_onbellek/
+*.log
+BIST_Quant_Raporu.xlsx
+BIST_Quant_Raporu.csv
+*.tmp
