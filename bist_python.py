@@ -16,6 +16,7 @@ Not: Yatırım tavsiyesi değildir; araştırma ve öğrenme amaçlıdır.
 
 import argparse
 import calendar
+import json
 import logging
 import os
 import queue
@@ -68,12 +69,36 @@ KOMISYON_ORANI = 0.002         # tek yön komisyon + kayma
 STOP_ATR_CARPANI = 1.5
 STOP_EK_KAYMA = 0.003
 YILLIK_FAIZ = 0.37
-RISKSIZ_UFUK = (1.0 + YILLIK_FAIZ) ** (UFUK / 252.0) - 1.0
-GUNLUK_FAIZ = (1.0 + YILLIK_FAIZ) ** (1.0 / 252.0) - 1.0
-
 BOLUNME_ESIGI = 0.35           # düzeltilmemiş bölünme / veri hatası eşiği
 ONBELLEK_SURESI_SAAT = 6
+FINANSAL_ONBELLEK_SAAT = 24
 SEANS_ICI_SON_BARI_AT = True
+
+# TCMB politika faizi tarihsel takvimi (tarih, yıllık oran)
+TCMB_FAIZ_TAKVIMI = [
+    ("2020-01-01", 0.140),
+    ("2022-08-18", 0.130),
+    ("2022-09-22", 0.120),
+    ("2022-10-20", 0.105),
+    ("2022-11-24", 0.090),
+    ("2023-02-23", 0.085),
+    ("2023-06-22", 0.150),
+    ("2023-07-20", 0.175),
+    ("2023-08-24", 0.250),
+    ("2023-09-21", 0.300),
+    ("2023-10-26", 0.350),
+    ("2023-11-23", 0.400),
+    ("2023-12-21", 0.425),
+    ("2024-01-25", 0.450),
+    ("2024-03-21", 0.500),
+    ("2024-12-26", 0.475),
+    ("2025-01-23", 0.450),
+    ("2025-03-06", 0.425),
+    ("2025-04-17", 0.460),
+    ("2025-07-24", 0.430),
+    ("2025-10-23", 0.400),
+    ("2026-01-01", YILLIK_FAIZ),
+]
 
 PERM_SAYISI = 300
 ANLAMLILIK = 0.05
@@ -354,6 +379,82 @@ def tl_hacim(df, gun=21):
     return float((df["Close"] * df["Volume"]).tail(gun).mean())
 
 
+def tarihler_icin_faiz_serisi(tarihler):
+    """Her işlem günü için o tarihte geçerli TCMB yıllık politika faizi dizisini döndürür."""
+    takvim = [(pd.Timestamp(t), float(r)) for t, r in TCMB_FAIZ_TAKVIMI]
+    idx = pd.to_datetime(tarihler)
+    oranlar = np.full(len(idx), YILLIK_FAIZ, dtype=float)
+    for t_bas, r in takvim:
+        oranlar[idx >= t_bas] = r
+    return oranlar
+
+
+def kar_marji_getir(kod, zorla_indir=False):
+    """yfinance çeyreklik gelir tablosundan Net ve Faaliyet kâr marjlarını döndürür (24s önbellekli)."""
+    bos = {"net_marj": np.nan, "faaliyet_marj": np.nan, "marj_trend": np.nan, "donem": "-"}
+    os.makedirs(ONBELLEK_KLASORU, exist_ok=True)
+    yol = os.path.join(ONBELLEK_KLASORU, f"{kod}_finansal.json")
+
+    if not zorla_indir and os.path.exists(yol):
+        if (time.time() - os.path.getmtime(yol)) < FINANSAL_ONBELLEK_SAAT * 3600:
+            try:
+                with open(yol, "r", encoding="utf-8") as f:
+                    return json.load(f)
+            except Exception:
+                pass
+
+    try:
+        with _YF_LOCK:
+            q = yf.Ticker(f"{kod}.IS").quarterly_income_stmt
+        if q is None or q.empty:
+            return bos
+
+        def _satir_bul(adaylar):
+            for a in adaylar:
+                if a in q.index:
+                    return pd.to_numeric(q.loc[a], errors="coerce")
+            return None
+
+        gelir = _satir_bul(["Total Revenue", "Operating Revenue"])
+        net_kar = _satir_bul(["Net Income", "Net Income Common Stockholders", "Net Income From Continuing Operation Net Minority Interest"])
+        faal_kar = _satir_bul(["Total Operating Income As Reported", "Operating Income", "EBIT"])
+
+        if gelir is None or net_kar is None:
+            return bos
+
+        marj_serisi = (net_kar / gelir.replace(0.0, np.nan)).dropna() * 100.0
+        if len(marj_serisi) == 0:
+            return bos
+
+        net_marj = float(marj_serisi.iloc[0])
+        donem = str(marj_serisi.index[0])[:10]
+        marj_trend = float(net_marj - marj_serisi.iloc[1:4].mean()) if len(marj_serisi) > 1 else 0.0
+
+        faaliyet_marj = np.nan
+        if faal_kar is not None:
+            f_serisi = (faal_kar / gelir.replace(0.0, np.nan)).dropna() * 100.0
+            if len(f_serisi) > 0:
+                faaliyet_marj = float(f_serisi.iloc[0])
+
+        sonuc = {
+            "net_marj": round(net_marj, 2) if np.isfinite(net_marj) else np.nan,
+            "faaliyet_marj": round(faaliyet_marj, 2) if np.isfinite(faaliyet_marj) else np.nan,
+            "marj_trend": round(marj_trend, 2) if np.isfinite(marj_trend) else np.nan,
+            "donem": donem,
+        }
+        try:
+            gecici = f"{yol}.{os.getpid()}.{threading.get_ident()}.tmp"
+            with open(gecici, "w", encoding="utf-8") as f:
+                json.dump(sonuc, f)
+            os.replace(gecici, yol)
+        except OSError:
+            pass
+        return sonuc
+    except Exception as e:
+        logging.warning("%s finansal veri alınamadı: %s", kod, e)
+        return bos
+
+
 # ---------------------------------------------------------------------
 # 3. Özellik Mühendisliği
 # ---------------------------------------------------------------------
@@ -509,27 +610,31 @@ def walk_forward_tahmin(X, y):
 # ---------------------------------------------------------------------
 # 5. Backtest ve İstatistiksel Testler
 # ---------------------------------------------------------------------
-def simule_et(sinyal, getiri, giris, atr, gelecek_min, ofset):
-    """Örtüşmeyen UFUK günlük pencerelerle gerçekçi komisyon/stop simülasyonu."""
+def simule_et(sinyal, getiri, giris, atr, gelecek_min, ofset, faiz_yillik=None):
+    """Örtüşmeyen UFUK günlük pencerelerle dinamik faizli komisyon/stop simülasyonu."""
     sig_l = sinyal.tolist()
     get_l = getiri.tolist()
     gir_l = giris.tolist()
     atr_l = atr.tolist()
     min_l = gelecek_min.tolist()
+    n = len(get_l)
+    faiz_l = faiz_yillik.tolist() if faiz_yillik is not None else [YILLIK_FAIZ] * n
 
     model = bh = faiz = 1.0
     zirve_m = zirve_b = 1.0
     dd_m = dd_b = 0.0
     islem = pencere = kazanan = 0
     pozisyonda = False
-    kalan_faiz = (1.0 + GUNLUK_FAIZ) ** (UFUK * 0.5) - 1.0
-    n = len(get_l)
 
     for k in range(ofset, n, UFUK):
         g = get_l[k]
+        r_yil = faiz_l[k]
+        r_ufuk = (1.0 + r_yil) ** (UFUK / 252.0) - 1.0
+        r_kalan = (1.0 + r_yil) ** ((UFUK * 0.5) / 252.0) - 1.0
+
         pencere += 1
         bh *= max(1.0 + g, 0.01)
-        faiz *= 1.0 + RISKSIZ_UFUK
+        faiz *= 1.0 + r_ufuk
 
         if sig_l[k]:
             giris_k = max(gir_l[k], 1e-6)
@@ -538,7 +643,7 @@ def simule_et(sinyal, getiri, giris, atr, gelecek_min, ofset):
 
             if min_l[k] <= stop:
                 net = (stop / giris_k) - 1.0 - STOP_EK_KAYMA - giris_kom - KOMISYON_ORANI
-                model *= max(1.0 + net, 0.05) * (1.0 + kalan_faiz)
+                model *= max(1.0 + net, 0.05) * (1.0 + r_kalan)
                 if not pozisyonda:
                     islem += 1
                 pozisyonda = False
@@ -555,7 +660,7 @@ def simule_et(sinyal, getiri, giris, atr, gelecek_min, ofset):
                 pozisyonda = devam
         else:
             pozisyonda = False
-            model *= 1.0 + RISKSIZ_UFUK
+            model *= 1.0 + r_ufuk
 
         if model > zirve_m:
             zirve_m = model
@@ -576,9 +681,55 @@ def simule_et(sinyal, getiri, giris, atr, gelecek_min, ofset):
     }
 
 
-def ofset_ortalamali(sinyal, getiri, giris, atr, gelecek_min):
-    sonuclar = [simule_et(sinyal, getiri, giris, atr, gelecek_min, o) for o in range(UFUK)]
+def ofset_ortalamali(sinyal, getiri, giris, atr, gelecek_min, faiz_yillik=None):
+    sonuclar = [simule_et(sinyal, getiri, giris, atr, gelecek_min, o, faiz_yillik) for o in range(UFUK)]
     return {k: float(np.mean([s[k] for s in sonuclar])) for k in sonuclar[0]}
+
+
+def oos_egri_hesapla(tarihler, sinyal, getiri, giris, atr, gelecek_min, faiz_yillik=None):
+    """Grafik çizimi için 0 ofsetli kümülatif Model vs B&H getiri eğrisi (%) döndürür."""
+    sig_l = sinyal.tolist()
+    get_l = getiri.tolist()
+    gir_l = giris.tolist()
+    atr_l = atr.tolist()
+    min_l = gelecek_min.tolist()
+    n = len(get_l)
+    faiz_l = faiz_yillik.tolist() if faiz_yillik is not None else [YILLIK_FAIZ] * n
+
+    model = bh = 1.0
+    pozisyonda = False
+    t_list, m_list, b_list = [], [], []
+
+    for k in range(0, n, UFUK):
+        g = get_l[k]
+        r_yil = faiz_l[k]
+        r_ufuk = (1.0 + r_yil) ** (UFUK / 252.0) - 1.0
+        r_kalan = (1.0 + r_yil) ** ((UFUK * 0.5) / 252.0) - 1.0
+
+        bh *= max(1.0 + g, 0.01)
+        if sig_l[k]:
+            giris_k = max(gir_l[k], 1e-6)
+            stop = max(giris_k - STOP_ATR_CARPANI * max(atr_l[k], 0.0), giris_k * 0.50)
+            giris_kom = 0.0 if pozisyonda else KOMISYON_ORANI
+            if min_l[k] <= stop:
+                net = (stop / giris_k) - 1.0 - STOP_EK_KAYMA - giris_kom - KOMISYON_ORANI
+                model *= max(1.0 + net, 0.05) * (1.0 + r_kalan)
+                pozisyonda = False
+            else:
+                sonraki = k + UFUK
+                devam = sonraki < n and sig_l[sonraki]
+                cikis_kom = 0.0 if devam else KOMISYON_ORANI
+                model *= max(1.0 + g - giris_kom - cikis_kom, 0.05)
+                pozisyonda = devam
+        else:
+            pozisyonda = False
+            model *= 1.0 + r_ufuk
+
+        t_list.append(tarihler[k])
+        m_list.append((model - 1.0) * 100.0)
+        b_list.append((bh - 1.0) * 100.0)
+
+    return t_list, m_list, b_list
 
 
 def al_alma_farki(sinyal, getiri):
@@ -625,11 +776,10 @@ def nlp_yukle():
     return NLP["durum"]
 
 
-def _rss_basliklari_cek(kod, sirket):
-    arama = f"{kod} {sirket} hisse when:{HABER_GUN}d".replace("  ", " ").strip()
+def _rss_tek_sorgu(sorgu, max_adet):
     url = (
         "https://news.google.com/rss/search?q="
-        + urllib.parse.quote_plus(arama)
+        + urllib.parse.quote_plus(sorgu)
         + "&hl=tr&gl=TR&ceid=TR:tr"
     )
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 BISTQuant"})
@@ -637,17 +787,44 @@ def _rss_basliklari_cek(kod, sirket):
         akis = feedparser.parse(resp.read())
 
     sinir = time.time() - HABER_GUN * 86400
-    basliklar, goruldu = [], set()
+    sonuc = []
     for e in akis.entries:
-        if len(basliklar) >= HABER_SAYISI:
+        if len(sonuc) >= max_adet:
             break
         yayin = getattr(e, "published_parsed", None)
         if yayin and calendar.timegm(yayin) < sinir:
             continue
         b = getattr(e, "title", "").rsplit(" - ", 1)[0].strip()
-        if b and b.lower() not in goruldu:
-            goruldu.add(b.lower())
+        if b:
+            sonuc.append(b)
+    return sonuc
+
+
+def _rss_basliklari_cek(kod, sirket):
+    """Genel haberler ile KAP bildirimi odaklı haberleri birleştirip tekilleştirir."""
+    genel_sorgu = f"{kod} {sirket} hisse when:{HABER_GUN}d".replace("  ", " ").strip()
+    kap_sorgu = f"{kod} KAP bildirimi when:{HABER_GUN}d"
+
+    ham_liste = []
+    try:
+        for b in _rss_tek_sorgu(kap_sorgu, 3):
+            ham_liste.append(f"[KAP] {b}")
+    except Exception:
+        pass
+    try:
+        for b in _rss_tek_sorgu(genel_sorgu, HABER_SAYISI):
+            ham_liste.append(b)
+    except Exception:
+        pass
+
+    basliklar, goruldu = [], set()
+    for b in ham_liste:
+        anahtar = b.replace("[KAP] ", "").lower()
+        if anahtar not in goruldu:
+            goruldu.add(anahtar)
             basliklar.append(b)
+        if len(basliklar) >= HABER_SAYISI + 2:
+            break
     return basliklar
 
 
@@ -742,7 +919,7 @@ def _toplu_haber_on_yukle(hisseler):
 # ---------------------------------------------------------------------
 # 7. Quant Elek Sistemi ve Tek Hisse Analizi
 # ---------------------------------------------------------------------
-def quant_elek_degerlendir(ic, spread_pct, model_pct, bh_pct, faiz_pct, maruziyet_pct, fark_pct, sinyal_ust, haber_etiket):
+def quant_elek_degerlendir(ic, spread_pct, model_pct, bh_pct, faiz_pct, maruziyet_pct, fark_pct, sinyal_ust, haber_etiket, net_marj=np.nan):
     adimlar = []
     puan = 0
 
@@ -758,11 +935,13 @@ def quant_elek_degerlendir(ic, spread_pct, model_pct, bh_pct, faiz_pct, maruziye
 
     getiri_ok = (model_pct >= bh_pct * 0.90) and (model_pct > faiz_pct)
     marz_ok = 20.0 <= maruziyet_pct <= 85.0
-    if getiri_ok and marz_ok:
+    kar_ok = True if not np.isfinite(net_marj) else (net_marj > 0.0)
+    marj_not = f", Net Marj %{net_marj:.1f}" if np.isfinite(net_marj) else ""
+    if getiri_ok and marz_ok and kar_ok:
         puan += 1
-        adimlar.append(("2. Ticari Başarı", True, f"Model {model_pct:+.1f}% vs B&H {bh_pct:+.1f}%, Maruziyet %{maruziyet_pct:.0f}"))
+        adimlar.append(("2. Ticari Başarı", True, f"Model {model_pct:+.1f}% vs B&H {bh_pct:+.1f}%, Maruziyet %{maruziyet_pct:.0f}{marj_not}"))
     else:
-        adimlar.append(("2. Ticari Başarı", False, f"Model {model_pct:+.1f}%, B&H {bh_pct:+.1f}%, Faiz {faiz_pct:+.1f}%, Maruziyet %{maruziyet_pct:.0f}"))
+        adimlar.append(("2. Ticari Başarı", False, f"Model {model_pct:+.1f}%, B&H {bh_pct:+.1f}%, Faiz {faiz_pct:+.1f}%, Maruziyet %{maruziyet_pct:.0f}{marj_not}"))
 
     if bool(sinyal_ust) and fark_pct >= 1.5:
         puan += 1
@@ -819,20 +998,23 @@ def hisse_analiz_et(kod, sirket, xu100_close, haber_kullan=True, zorla_indir=Fal
         return None, f"yetersiz OOS ({int(oos.sum())} satır)"
 
     t_oos, e_oos, g_oos = tahmin[oos], esik[oos], y[oos]
+    oos_tarihler = egitim.index[oos]
+    faiz_oos = tarihler_icin_faiz_serisi(oos_tarihler)
     giris = egitim["Close"].values[oos]
     atr = egitim["ATR_14"].values[oos]
     gmin = egitim["Gelecek_Min"].values[oos]
     sinyal = t_oos > e_oos
     n_oos = len(g_oos)
 
-    rf = ofset_ortalamali(sinyal, g_oos, giris, atr, gmin)
-    mom = ofset_ortalamali(egitim["Getiri_20g"].values[oos] > 0, g_oos, giris, atr, gmin)
+    rf = ofset_ortalamali(sinyal, g_oos, giris, atr, gmin, faiz_oos)
+    mom = ofset_ortalamali(egitim["Getiri_20g"].values[oos] > 0, g_oos, giris, atr, gmin, faiz_oos)
     p_maruziyet = float(sinyal.mean())
     rng = np.random.default_rng(123)
     rast_getiri = float(np.mean([
-        ofset_ortalamali(rng.random(n_oos) < p_maruziyet, g_oos, giris, atr, gmin)["model"]
+        ofset_ortalamali(rng.random(n_oos) < p_maruziyet, g_oos, giris, atr, gmin, faiz_oos)["model"]
         for _ in range(RASTGELE_TEKRAR)
     ]))
+    oos_t, oos_m_egri, oos_b_egri = oos_egri_hesapla(oos_tarihler, sinyal, g_oos, giris, atr, gmin, faiz_oos)
 
     ic = np.nan
     if np.ptp(t_oos) > 1e-6:
@@ -875,12 +1057,16 @@ def hisse_analiz_et(kod, sirket, xu100_close, haber_kullan=True, zorla_indir=Fal
     sinyal_ust = bool(beklenen > canli_esik)
     fark_pct = (beklenen - ort) * 100.0
     spread_pct = spread * 100.0 if np.isfinite(spread) else np.nan
+    finansal = kar_marji_getir(kod, zorla_indir=zorla_indir)
+    net_marj = finansal.get("net_marj", np.nan)
 
     elek_puan, elek_etiket, elek_adimlar = quant_elek_degerlendir(
         ic, spread_pct, rf["model"] * 100.0, rf["bh"] * 100.0,
         rf["faiz"] * 100.0, p_maruziyet * 100.0, fark_pct, sinyal_ust, haber_etiket,
+        net_marj=net_marj,
     )
 
+    son_120 = veri.tail(120)
     return {
         "Hisse": kod,
         "Son Veri": veri.index[-1].strftime("%Y-%m-%d"),
@@ -894,6 +1080,7 @@ def hisse_analiz_et(kod, sirket, xu100_close, haber_kullan=True, zorla_indir=Fal
         "B&H (%)": rf["bh"] * 100.0,
         "Faiz (%)": rf["faiz"] * 100.0,
         "Maruziyet (%)": p_maruziyet * 100.0,
+        "Net Marj (%)": net_marj,
         "IC": ic,
         "Spread (%)": spread_pct,
         "Perm. p": p_hisse,
@@ -923,6 +1110,12 @@ def hisse_analiz_et(kod, sirket, xu100_close, haber_kullan=True, zorla_indir=Fal
         "_haber_basliklar": haber_basliklar,
         "_son_rsi": float(son["RSI_14"]),
         "_son_vol": float(son["Volatilite_20g"]) * 100.0,
+        "_finansal": finansal,
+        "_grafik_tarih": son_120.index.to_pydatetime().tolist(),
+        "_grafik_fiyat": son_120["Close"].astype(float).tolist(),
+        "_oos_tarih": [pd.Timestamp(t).to_pydatetime() for t in oos_t],
+        "_oos_model_egri": oos_m_egri,
+        "_oos_bh_egri": oos_b_egri,
     }, None
 
 
@@ -1010,7 +1203,7 @@ def ozet_metni(ozet, atlananlar):
         f"(Kazanma: %{ozet['basari_ort'] * 100:.0f}) | Max DD: Model {p(ozet['dd_model'])} / B&H {p(ozet['dd_bh'])}",
         f"B&H'yi geçen: %{ozet['model_gecen_bh'] * 100:.0f} | Faizi geçen: %{ozet['model_gecen_faiz'] * 100:.0f}",
         "",
-        f"Not: Sabit %{YILLIK_FAIZ * 100:.0f} yıllık faiz varsayıldı. Havuz bugünün hisselerinden oluşur.",
+        "Not: Nakit faizi olarak TCMB tarihsel politika faizi takvimi kullanılmıştır. Havuz bugünün hisselerinden oluşur.",
     ]
     a = atlama_metni(atlananlar)
     if a:
@@ -1033,9 +1226,9 @@ def analiz_calistir(hisseler, ilerleme=None, haber_kullan=True, zorla_indir=Fals
         ilerleme(0, toplam, "Haber başlıkları analiz ediliyor...")
         _toplu_haber_on_yukle(hisseler)
 
-    ilerleme(0, toplam, "Fiyat verileri hazırlanıyor...")
+    ilerleme(0, toplam, "Fiyat ve bilanço verileri hazırlanıyor...")
     with ThreadPoolExecutor(max_workers=6) as ex:
-        list(ex.map(lambda k: veri_getir(f"{k}.IS", zorla_indir=zorla_indir), hisseler.keys()))
+        list(ex.map(lambda k: (veri_getir(f"{k}.IS", zorla_indir=zorla_indir), kar_marji_getir(k, zorla_indir=zorla_indir)), hisseler.keys()))
 
     sonuclar, atlananlar = [], []
     tamamlanan = 0
@@ -1114,6 +1307,9 @@ def raporu_kaydet(sonuc, yol=RAPOR_DOSYASI):
 def arayuzu_baslat():
     import customtkinter as ctk
     from tkinter import messagebox, ttk
+    import matplotlib.dates as mdates
+    from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+    from matplotlib.figure import Figure
 
     TEMALAR = {
         "Light": {
@@ -1165,6 +1361,7 @@ def arayuzu_baslat():
         ("B&H (%)", 78),
         ("Faiz (%)", 74),
         ("Maruziyet (%)", 92),
+        ("Net Marj (%)", 86),
         ("IC", 64),
         ("Spread (%)", 84),
         ("Perm. p", 68),
@@ -1189,6 +1386,7 @@ def arayuzu_baslat():
             self.kuyruk = queue.Queue()
             self.son_sonuc = None
             self.hisse_haritasi = {}
+            self.secili_kod = None
             self.calisiyor = False
             self.siralama_sutun = "Fark (%)"
             self.siralama_azalan = True
@@ -1350,6 +1548,7 @@ def arayuzu_baslat():
             self.alt_sekmeler.pack(fill="x", padx=24, pady=(0, 18))
 
             s_detay = self.alt_sekmeler.add("Hisse Detayı")
+            s_grafik = self.alt_sekmeler.add("Grafikler")
             s_ozet = self.alt_sekmeler.add("Havuz Özeti")
             s_kurallar = self.alt_sekmeler.add("Quant Kuralları")
             s_hisseler = self.alt_sekmeler.add("Hisse Havuzu")
@@ -1357,6 +1556,10 @@ def arayuzu_baslat():
             self.txt_detay = ctk.CTkTextbox(s_detay, height=160, wrap="word", font=("Consolas", 12), border_width=0)
             self.txt_detay.pack(fill="both", expand=True, padx=4, pady=4)
             self._metin_yaz(self.txt_detay, "Tablodan bir hisse seçtiğinizde işlem planı, Quant elek karnesi ve haberler burada görüntülenir.")
+
+            self.grafik_fig = Figure(figsize=(10, 2.35), dpi=100)
+            self.grafik_canvas = FigureCanvasTkAgg(self.grafik_fig, master=s_grafik)
+            self.grafik_canvas.get_tk_widget().pack(fill="both", expand=True, padx=4, pady=4)
 
             self.ozet_kutusu = ctk.CTkTextbox(s_ozet, height=160, wrap="word", font=("Consolas", 12), border_width=0)
             self.ozet_kutusu.pack(fill="both", expand=True, padx=4, pady=4)
@@ -1499,6 +1702,7 @@ def arayuzu_baslat():
 
             if self.son_sonuc and self.son_sonuc.get("ozet"):
                 self._kpi_guncelle(self.son_sonuc["ozet"], self.son_sonuc.get("sure_sn", 0.0))
+            self._grafik_guncelle(self.hisse_haritasi.get(self.secili_kod) if self.secili_kod else None)
 
         def _metin_yaz(self, kutu, metin):
             kutu.configure(state="normal")
@@ -1732,6 +1936,7 @@ def arayuzu_baslat():
                         f"{s['B&H (%)']:+.1f}%",
                         f"{s['Faiz (%)']:+.1f}%",
                         f"{s['Maruziyet (%)']:.0f}%",
+                        nan(s.get("Net Marj (%)"), "{:+.1f}%"),
                         nan(s["IC"], "{:+.3f}"),
                         nan(s["Spread (%)"], "{:+.2f}%"),
                         nan(s["Perm. p"], "{:.3f}"),
@@ -1756,7 +1961,17 @@ def arayuzu_baslat():
             s = self.hisse_haritasi.get(kod)
             if not s:
                 return
+            self.secili_kod = kod
             sirket = s.get("_sirket", "")
+            fin = s.get("_finansal", {})
+            nm = fin.get("net_marj", np.nan)
+            fm = fin.get("faaliyet_marj", np.nan)
+            tr = fin.get("marj_trend", np.nan)
+            fin_ozet = (
+                f"Net Marj %{nm:.1f} | Faaliyet Marjı %{fm:.1f} | Trend {tr:+.1f}p ({fin.get('donem', '-')})"
+                if np.isfinite(nm) and np.isfinite(fm)
+                else (f"Net Marj %{nm:.1f} ({fin.get('donem', '-')})" if np.isfinite(nm) else "Finansal veri yok")
+            )
             satirlar = [
                 f"{kod} ({sirket}) - İşlem Planı ve Quant Karnesi",
                 "-" * 60,
@@ -1764,6 +1979,7 @@ def arayuzu_baslat():
                 f"Beklenen    : {s['Beklenen (%)']:+.2f}% (Ortalamadan Fark: {s['Fark (%)']:+.2f}%)",
                 f"Hedef / Stop: {s['Hedef']:.2f} TL / {s['Stop']:.2f} TL | R/R: {s['R/R']:.2f}x",
                 f"Teknik      : RSI(14) {s['_son_rsi']:.1f} | ATR(14) {s['_atr']:.2f} TL | Volatilite %{s['_son_vol']:.1f}",
+                f"Temel       : {fin_ozet}",
                 f"OOS Test    : Model {s['Model (%)']:+.1f}% | B&H {s['B&H (%)']:+.1f}% | Kazanma %{s['_basari']*100:.0f}",
                 "",
                 f"Quant Elek ({s['Elek']}):",
@@ -1772,7 +1988,7 @@ def arayuzu_baslat():
                 durum = "GEÇTİ" if gecti else "KALDI"
                 satirlar.append(f"  [{durum}] {adim_ad}: {aciklama}")
 
-            satirlar += ["", f"Haberler ({s['Haber']}):"]
+            satirlar += ["", f"Haberler / KAP ({s['Haber']}):"]
             haberler = s.get("_haber_basliklar", [])
             if haberler:
                 satirlar.extend(f"  - {b}" for b in haberler)
@@ -1780,6 +1996,56 @@ def arayuzu_baslat():
                 satirlar.append("  - Eşleşen güncel haber başlığı yok veya NLP devre dışı.")
 
             self._metin_yaz(self.txt_detay, "\n".join(satirlar))
+            self._grafik_guncelle(s)
+
+        def _grafik_guncelle(self, s):
+            t = TEMALAR[self.tema_modu]
+            self.grafik_fig.clear()
+            self.grafik_fig.patch.set_facecolor(t["bg"])
+
+            if not s:
+                ax = self.grafik_fig.add_subplot(111)
+                ax.set_facecolor(t["bg"])
+                ax.text(0.5, 0.5, "Grafik için tablodan bir hisse seçin", color=t["muted"], ha="center", va="center", fontsize=11)
+                ax.axis("off")
+                self.grafik_canvas.draw_idle()
+                return
+
+            ax1 = self.grafik_fig.add_subplot(121)
+            ax2 = self.grafik_fig.add_subplot(122)
+
+            for ax in (ax1, ax2):
+                ax.set_facecolor(t["bg"])
+                ax.tick_params(colors=t["muted"], labelsize=8)
+                for kenar in ax.spines.values():
+                    kenar.set_visible(False)
+                ax.grid(True, linestyle=":", linewidth=0.6, color=t["surface_alt"], alpha=0.8)
+
+            # Sol grafik: Fiyat + Hedef / Stop
+            g_t = s.get("_grafik_tarih", [])
+            g_f = s.get("_grafik_fiyat", [])
+            if g_t and g_f:
+                ax1.plot(g_t, g_f, color=t["accent"], linewidth=1.6, label="Kapanış")
+                ax1.axhline(s["Hedef"], color=t["pos"], linestyle="--", linewidth=1.1, label=f"Hedef {s['Hedef']:.2f}")
+                ax1.axhline(s["Stop"], color=t["neg"], linestyle="--", linewidth=1.1, label=f"Stop {s['Stop']:.2f}")
+                ax1.set_title(f"{s['Hisse']} Son 120 Gün ve Hedef/Stop", color=t["text"], fontsize=10, fontweight="bold", pad=6)
+                ax1.xaxis.set_major_formatter(mdates.DateFormatter("%m-%y"))
+                ax1.legend(loc="upper left", frameon=False, fontsize=8, labelcolor=t["text"])
+
+            # Sağ grafik: OOS Model vs B&H kümülatif getiri eğrisi
+            o_t = s.get("_oos_tarih", [])
+            o_m = s.get("_oos_model_egri", [])
+            o_b = s.get("_oos_bh_egri", [])
+            if o_t and o_m:
+                ax2.plot(o_t, o_m, color=t["pos"], linewidth=1.6, label=f"Model ({s['Model (%)']:+.1f}%)")
+                ax2.plot(o_t, o_b, color=t["muted"], linewidth=1.3, linestyle="-", label=f"B&H ({s['B&H (%)']:+.1f}%)")
+                ax2.axhline(0.0, color=t["surface_alt"], linewidth=0.8)
+                ax2.set_title(f"{s['Hisse']} Out-of-Sample Getiri (%)", color=t["text"], fontsize=10, fontweight="bold", pad=6)
+                ax2.xaxis.set_major_formatter(mdates.DateFormatter("%m-%y"))
+                ax2.legend(loc="upper left", frameon=False, fontsize=8, labelcolor=t["text"])
+
+            self.grafik_fig.tight_layout(pad=1.2)
+            self.grafik_canvas.draw_idle()
 
         def aktar(self):
             if not self.son_sonuc:
