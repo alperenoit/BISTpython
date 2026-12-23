@@ -34,7 +34,11 @@ import optuna
 import pandas as pd
 import scipy.stats as stats
 import yfinance as yf
+from sklearn.ensemble import RandomForestRegressor, VotingRegressor
+from sklearn.linear_model import Ridge
 from sklearn.model_selection import TimeSeriesSplit
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
 from xgboost import XGBRegressor
 
 for _stream in (sys.stdout, sys.stderr):
@@ -102,11 +106,11 @@ TCMB_FAIZ_TAKVIMI = [
 
 PERM_SAYISI = 300
 ANLAMLILIK = 0.05
-RASTGELE_TEKRAR = 25
+RASTGELE_TEKRAR = 15
 
-OPTUNA_DENEME_WF = 10
-OPTUNA_DENEME_CANLI = 15
-MAX_IS_PARCACIGI = 4
+OPTUNA_DENEME_WF = 8
+OPTUNA_DENEME_CANLI = 12
+MAX_IS_PARCACIGI = min(6, os.cpu_count() or 4)
 
 HABER_GUN = 7
 HABER_SAYISI = 5
@@ -130,8 +134,11 @@ VARSAYILAN_HISSELER = {
 }
 
 FEATURE_COLS = [
-    "Getiri_1g", "Getiri_5g", "Getiri_20g", "Rolu_XU100_1g", "Rolu_XU100_5g",
-    "Fiyat_Uzaklik_SMA20", "Fiyat_Uzaklik_EMA50", "Hacim_Goreceli", "OBV_Goreceli",
+    "Getiri_1g", "Getiri_5g", "Getiri_20g",
+    "Rolu_XU100_1g", "Rolu_XU100_5g", "Rolu_XU100_20g",
+    "XU100_Trend_20g", "XU100_Uzaklik_EMA50",
+    "Fiyat_Uzaklik_SMA20", "Fiyat_Uzaklik_EMA50",
+    "Hacim_Goreceli", "OBV_Goreceli",
     "Volatilite_20g", "ATR_Goreceli", "RSI_14", "MACD_Hist_Norm", "BB_Konum",
 ]
 
@@ -478,6 +485,10 @@ def ozellikleri_hesapla(df, xu100_close):
     xu = veri["XU100_Close"]
     veri["Rolu_XU100_1g"] = veri["Getiri_1g"] - xu.pct_change(1)
     veri["Rolu_XU100_5g"] = veri["Getiri_5g"] - xu.pct_change(5)
+    veri["Rolu_XU100_20g"] = veri["Getiri_20g"] - xu.pct_change(20)
+    veri["XU100_Trend_20g"] = xu.pct_change(20)
+    xu_ema50 = xu.ewm(span=50, adjust=False, min_periods=35).mean()
+    veri["XU100_Uzaklik_EMA50"] = xu / xu_ema50 - 1.0
 
     sma20 = c.rolling(20).mean()
     ema50 = c.ewm(span=50, adjust=False, min_periods=35).mean()
@@ -528,21 +539,18 @@ _VARSAYILAN_XGB = {
 }
 
 
-def optimum_parametre_bul(X, y, n_trials=OPTUNA_DENEME_WF):
+def _tahmin_skoru_hesapla(y_v, preds, y_std):
+    """Düşük hata ve yüksek sıralama korelasyonunu ödüllendiren, sabit tahmini cezalandıran skor."""
+    rmse_norm = np.sqrt(np.mean((y_v - preds) ** 2)) / y_std
+    if float(np.std(preds)) < 1e-4 or np.ptp(preds) < 1e-4:
+        return float(rmse_norm + 0.25)
+    r, _ = stats.spearmanr(preds, y_v)
+    ic_ceza = -0.15 * (0.0 if np.isnan(r) else float(r))
+    return float(rmse_norm + ic_ceza)
+
+
+def optimum_parametre_bul(X, y, valid_splits, n_trials=OPTUNA_DENEME_WF):
     """Sabit tahmin tuzağını önleyen hibrit kayıp fonksiyonuyla XGBoost parametrelerini seçer."""
-    n = len(X)
-    if n < 120:
-        return dict(_VARSAYILAN_XGB)
-
-    ic_split = 3 if n >= 240 else 2
-    valid_splits = [
-        (tr, val)
-        for tr, val in TimeSeriesSplit(n_splits=ic_split, gap=UFUK).split(X)
-        if len(tr) >= 50 and len(val) >= 20
-    ]
-    if not valid_splits:
-        return dict(_VARSAYILAN_XGB)
-
     y_std = max(float(np.std(y)), 1e-4)
 
     def objective(trial):
@@ -560,22 +568,11 @@ def optimum_parametre_bul(X, y, n_trials=OPTUNA_DENEME_WF):
             "n_jobs": 1,
             "verbosity": 0,
         }
-
         skorlar = []
         for tr_idx, val_idx in valid_splits:
             m = XGBRegressor(**param)
             m.fit(X[tr_idx], y[tr_idx])
-            preds = m.predict(X[val_idx])
-            y_v = y[val_idx]
-
-            rmse_norm = np.sqrt(np.mean((y_v - preds) ** 2)) / y_std
-            if float(np.std(preds)) < 1e-4 or np.ptp(preds) < 1e-4:
-                ic_ceza = 0.25
-            else:
-                r, _ = stats.spearmanr(preds, y_v)
-                ic_ceza = -0.15 * (0.0 if np.isnan(r) else float(r))
-            skorlar.append(rmse_norm + ic_ceza)
-
+            skorlar.append(_tahmin_skoru_hesapla(y[val_idx], m.predict(X[val_idx]), y_std))
         return float(np.mean(skorlar))
 
     study = optuna.create_study(
@@ -586,7 +583,83 @@ def optimum_parametre_bul(X, y, n_trials=OPTUNA_DENEME_WF):
 
     en_iyi = dict(study.best_params)
     en_iyi.update({"tree_method": "hist", "random_state": 42, "n_jobs": 1, "verbosity": 0})
-    return en_iyi
+    return en_iyi, float(study.best_value)
+
+
+def _winsorize_y(y_arr, alt=2.0, ust=98.0):
+    """Yalnızca eğitim verisindeki uç sıçramaları kırparak model gürültüsünü azaltır."""
+    if len(y_arr) < 30:
+        return y_arr
+    lo, hi = np.percentile(y_arr, [alt, ust])
+    return np.clip(y_arr, lo, hi)
+
+
+def en_iyi_modeli_sec(X, y, n_trials_xgb=OPTUNA_DENEME_WF):
+    """Yalnızca verilen eğitim verisinin iç doğrulamasında XGBoost, RandomForest, Ridge
+    ve En İyi-2 Ensemble modellerini yarıştırır; kazanan modeli ve adını döndürür."""
+    n = len(X)
+    if n < 120:
+        return "XGBoost", XGBRegressor(**_VARSAYILAN_XGB)
+
+    ic_split = 3 if n >= 240 else 2
+    valid_splits = [
+        (tr, val)
+        for tr, val in TimeSeriesSplit(n_splits=ic_split, gap=UFUK).split(X)
+        if len(tr) >= 50 and len(val) >= 20
+    ]
+    if not valid_splits:
+        return "XGBoost", XGBRegressor(**_VARSAYILAN_XGB)
+
+    y_std = max(float(np.std(y)), 1e-4)
+
+    # 1. XGBoost (Optuna ile)
+    xgb_param, _ = optimum_parametre_bul(X, _winsorize_y(y), valid_splits, n_trials=n_trials_xgb)
+
+    # 2. Tüm adayların iç doğrulama tahminlerini toplayıp Ensemble dahil kıyasla
+    rf_param = {"n_estimators": 100, "max_depth": 5, "min_samples_leaf": 10, "random_state": 42, "n_jobs": 1}
+    tahminler = {"XGBoost": [], "RandomForest": [], "Ridge": []}
+    gercekler = []
+
+    for tr_idx, val_idx in valid_splits:
+        y_tr_w = _winsorize_y(y[tr_idx])
+        y_v = y[val_idx]
+        gercekler.append(y_v)
+
+        m_xgb = XGBRegressor(**xgb_param)
+        m_xgb.fit(X[tr_idx], y_tr_w)
+        tahminler["XGBoost"].append(m_xgb.predict(X[val_idx]))
+
+        m_rf = RandomForestRegressor(**rf_param)
+        m_rf.fit(X[tr_idx], y_tr_w)
+        tahminler["RandomForest"].append(m_rf.predict(X[val_idx]))
+
+        m_rg = Pipeline([("scaler", StandardScaler()), ("ridge", Ridge(alpha=15.0))])
+        m_rg.fit(X[tr_idx], y_tr_w)
+        tahminler["Ridge"].append(m_rg.predict(X[val_idx]))
+
+    tekli_skorlar = []
+    for ad in ("XGBoost", "RandomForest", "Ridge"):
+        sk = float(np.mean([_tahmin_skoru_hesapla(gv, pv, y_std) for gv, pv in zip(gercekler, tahminler[ad])]))
+        tekli_skorlar.append((sk, ad))
+    tekli_skorlar.sort(key=lambda item: item[0])
+
+    top1_ad, top2_ad = tekli_skorlar[0][1], tekli_skorlar[1][1]
+    ens_skor = float(np.mean([
+        _tahmin_skoru_hesapla(gv, 0.5 * (p1 + p2), y_std)
+        for gv, p1, p2 in zip(gercekler, tahminler[top1_ad], tahminler[top2_ad])
+    ]))
+
+    kurucular = {
+        "XGBoost": lambda: XGBRegressor(**xgb_param),
+        "RandomForest": lambda: RandomForestRegressor(**rf_param),
+        "Ridge": lambda: Pipeline([("scaler", StandardScaler()), ("ridge", Ridge(alpha=15.0))]),
+    }
+
+    if ens_skor < tekli_skorlar[0][0]:
+        ens_ad = f"Ensemble ({top1_ad[:3]}+{top2_ad[:3]})"
+        return ens_ad, VotingRegressor([(top1_ad, kurucular[top1_ad]()), (top2_ad, kurucular[top2_ad]())])
+
+    return top1_ad, kurucular[top1_ad]()
 
 
 def _dinamik_esik_hesapla(y_tr):
@@ -599,9 +672,8 @@ def walk_forward_tahmin(X, y):
     tahmin = np.full(n, np.nan)
     esik = np.full(n, np.nan)
     for tr, te in TimeSeriesSplit(n_splits=N_SPLIT, gap=UFUK).split(X):
-        param = optimum_parametre_bul(X[tr], y[tr], n_trials=OPTUNA_DENEME_WF)
-        m = XGBRegressor(**param)
-        m.fit(X[tr], y[tr])
+        _, m = en_iyi_modeli_sec(X[tr], y[tr], n_trials_xgb=OPTUNA_DENEME_WF)
+        m.fit(X[tr], _winsorize_y(y[tr]))
         tahmin[te] = m.predict(X[te])
         esik[te] = _dinamik_esik_hesapla(y[tr])
     return tahmin, esik, ~np.isnan(tahmin)
@@ -829,10 +901,15 @@ def _rss_basliklari_cek(kod, sirket):
 
 
 def _duygu_skorla(basliklar, ciktilar):
-    """Ham model çıktılarını ortak biçimde skor, etiket ve detay listesine çevirir."""
+    """Ham model çıktılarını yön, skor, haber ve KAP sayısı içeren özet etikete çevirir."""
     toplam = 0.0
     detaylar = []
+    kap_sayisi = 0
+    pos_say = neg_say = 0
+
     for b, s in zip(basliklar, ciktilar):
+        if b.startswith("[KAP]"):
+            kap_sayisi += 1
         puan = float(s.get("score", 0.0))
         lbl = str(s.get("label", "")).lower()
         yon = 0.0
@@ -840,18 +917,28 @@ def _duygu_skorla(basliklar, ciktilar):
         if puan >= NLP_GUVEN_ESIGI:
             if lbl.startswith("pos") or lbl == "label_1":
                 yon, durum = puan, "Pozitif"
+                pos_say += 1
             elif lbl.startswith("neg") or lbl == "label_0":
                 yon, durum = -puan, "Negatif"
+                neg_say += 1
         toplam += yon
         detaylar.append(f"[{durum} {yon:+.2f}] {b}")
 
-    skor = toplam / len(basliklar)
+    n_h = len(basliklar)
+    skor = toplam / n_h
     if skor > 0.25:
-        etiket = f"Pozitif ({skor:+.2f})"
+        yon_str = "Pozitif"
     elif skor < -0.25:
-        etiket = f"Negatif ({skor:+.2f})"
+        yon_str = "Negatif"
     else:
-        etiket = f"Nötr ({skor:+.2f})"
+        yon_str = "Nötr"
+
+    ek_parcalar = [f"{n_h}h"]
+    if kap_sayisi > 0:
+        ek_parcalar.append(f"{kap_sayisi} KAP")
+    if pos_say or neg_say:
+        ek_parcalar.append(f"+{pos_say}/-{neg_say}")
+    etiket = f"{yon_str} ({skor:+.2f}) | {' '.join(ek_parcalar)}"
     return skor, etiket, detaylar
 
 
@@ -1030,8 +1117,8 @@ def hisse_analiz_et(kod, sirket, xu100_close, haber_kullan=True, zorla_indir=Fal
         if np.isfinite(spread) and len(gecerli_null) > 0 else np.nan
     )
 
-    canli_model = XGBRegressor(**optimum_parametre_bul(X, y, n_trials=OPTUNA_DENEME_CANLI))
-    canli_model.fit(X, y)
+    algoritma_adi, canli_model = en_iyi_modeli_sec(X, y, n_trials_xgb=OPTUNA_DENEME_CANLI)
+    canli_model.fit(X, _winsorize_y(y))
     son = veri.iloc[-1]
     beklenen = float(canli_model.predict(son[FEATURE_COLS].values.reshape(1, -1).astype(float))[0])
     canli_esik = _dinamik_esik_hesapla(y)
@@ -1067,31 +1154,32 @@ def hisse_analiz_et(kod, sirket, xu100_close, haber_kullan=True, zorla_indir=Fal
     )
 
     son_120 = veri.tail(120)
+    basari_pct = rf["basari_orani"] * 100.0
+    stop_risk_pct = (stop / fiyat - 1.0) * 100.0
     return {
         "Hisse": kod,
-        "Son Veri": veri.index[-1].strftime("%Y-%m-%d"),
         "Fiyat": fiyat,
         "Beklenen (%)": beklenen * 100.0,
-        "Fark (%)": fark_pct,
         "Hedef": hedef_fiyat,
         "Stop": stop,
         "R/R": rr_orani,
-        "Model (%)": rf["model"] * 100.0,
-        "B&H (%)": rf["bh"] * 100.0,
-        "Faiz (%)": rf["faiz"] * 100.0,
-        "Maruziyet (%)": p_maruziyet * 100.0,
+        "Başarı (%)": basari_pct,
+        "Strateji (%)": rf["model"] * 100.0,
+        "Al-Tut (%)": rf["bh"] * 100.0,
         "Net Marj (%)": net_marj,
-        "IC": ic,
-        "Spread (%)": spread_pct,
-        "Perm. p": p_hisse,
         "Haber": haber_etiket,
+        "Algoritma": algoritma_adi,
         "Sinyal": "Al" if sinyal_ust else "Bekle",
-        "Elek": elek_etiket,
+        "Güven": elek_etiket,
         "Not": "; ".join(notlar),
+        "_son_veri": veri.index[-1].strftime("%Y-%m-%d"),
+        "_fark_pct": fark_pct,
+        "_ic": ic,
+        "_spread_pct": spread_pct,
+        "_perm_p": p_hisse,
         "_sirket": sirket,
         "_spread": spread,
         "_null": nuller,
-        "_ic": ic,
         "_model": rf["model"],
         "_bh": rf["bh"],
         "_faiz": rf["faiz"],
@@ -1104,6 +1192,7 @@ def hisse_analiz_et(kod, sirket, xu100_close, haber_kullan=True, zorla_indir=Fal
         "_dd_bh": rf["dd_bh"],
         "_n_oos": n_oos,
         "_atr": atr_son,
+        "_stop_risk_pct": stop_risk_pct,
         "_hacim_m": hacim / 1e6,
         "_elek_puan": elek_puan,
         "_elek_adimlar": elek_adimlar,
@@ -1255,7 +1344,7 @@ def analiz_calistir(hisseler, ilerleme=None, haber_kullan=True, zorla_indir=Fals
                     sonuclar.append(sonuc)
                 ilerleme(tamamlanan, toplam, f"{tamamlanan}/{toplam} - {kod}")
 
-    sonuclar.sort(key=lambda s: (s.get("_elek_puan", 0), s.get("Fark (%)", -999)), reverse=True)
+    sonuclar.sort(key=lambda s: (s.get("_elek_puan", 0), s.get("Beklenen (%)", -999)), reverse=True)
     atlananlar.sort(key=lambda x: x[0])
 
     ozet = havuz_ozeti_hesapla(sonuclar)
@@ -1276,7 +1365,7 @@ def sonuclari_tabloya_cevir(sonuclar):
     if not sonuclar:
         return pd.DataFrame()
     df = pd.DataFrame([{k: v for k, v in s.items() if not k.startswith("_")} for s in sonuclar])
-    return df.sort_values("Fark (%)", ascending=False).reset_index(drop=True)
+    return df.sort_values("Beklenen (%)", ascending=False).reset_index(drop=True)
 
 
 def raporu_kaydet(sonuc, yol=RAPOR_DOSYASI):
@@ -1349,26 +1438,21 @@ def arayuzu_baslat():
     }
 
     SUTUNLAR = [
-        ("Hisse", 72),
-        ("Son Veri", 88),
-        ("Fiyat", 78),
-        ("Beklenen (%)", 96),
-        ("Fark (%)", 82),
-        ("Hedef", 78),
-        ("Stop", 78),
-        ("R/R", 58),
-        ("Model (%)", 82),
-        ("B&H (%)", 78),
-        ("Faiz (%)", 74),
-        ("Maruziyet (%)", 92),
-        ("Net Marj (%)", 86),
-        ("IC", 64),
-        ("Spread (%)", 84),
-        ("Perm. p", 68),
-        ("Haber", 120),
-        ("Sinyal", 70),
-        ("Elek", 104),
-        ("Not", 160),
+        ("Hisse", 74),
+        ("Fiyat", 80),
+        ("Beklenen (%)", 102),
+        ("Hedef", 80),
+        ("Stop", 80),
+        ("R/R", 62),
+        ("Başarı (%)", 86),
+        ("Strateji (%)", 94),
+        ("Al-Tut (%)", 86),
+        ("Net Marj (%)", 90),
+        ("Haber", 168),
+        ("Algoritma", 128),
+        ("Sinyal", 68),
+        ("Güven", 110),
+        ("Not", 165),
     ]
 
     ctk.set_default_color_theme("blue")
@@ -1388,7 +1472,7 @@ def arayuzu_baslat():
             self.hisse_haritasi = {}
             self.secili_kod = None
             self.calisiyor = False
-            self.siralama_sutun = "Fark (%)"
+            self.siralama_sutun = "Güven"
             self.siralama_azalan = True
             self.aktif_filtre = "Tümü"
 
@@ -1466,10 +1550,10 @@ def arayuzu_baslat():
             for i in range(4):
                 self.kpi_cerceve.grid_columnconfigure(i, weight=1, uniform="kpi")
 
-            self.kpi_hukum = self._kpi_karti_olustur(self.kpi_cerceve, 0, "DOĞRULAMA", "Bekleniyor", "Analiz başlatılmadı")
-            self.kpi_ic = self._kpi_karti_olustur(self.kpi_cerceve, 1, "SİNYAL KALİTESİ", "-", "Ortalama IC ve Spread")
-            self.kpi_getiri = self._kpi_karti_olustur(self.kpi_cerceve, 2, "OOS GETİRİ", "-", "Model ve B&H karşılaştırması")
-            self.kpi_elek = self._kpi_karti_olustur(self.kpi_cerceve, 3, "QUANT ELEĞİ", "-", "Tam onay ve güçlü adaylar")
+            self.kpi_hukum = self._kpi_karti_olustur(self.kpi_cerceve, 0, "MODEL GÜVENİ", "Bekleniyor", "Analiz başlatılmadı")
+            self.kpi_ic = self._kpi_karti_olustur(self.kpi_cerceve, 1, "İŞLEM BAŞARISI", "-", "Ortalama kazanma oranı")
+            self.kpi_getiri = self._kpi_karti_olustur(self.kpi_cerceve, 2, "STRATEJİ vs AL-TUT", "-", "Geçmiş test getirisi")
+            self.kpi_elek = self._kpi_karti_olustur(self.kpi_cerceve, 3, "ÖNE ÇIKANLAR", "-", "Tam onay ve güçlü adaylar")
 
             # Filtre ve durum satırı
             self.filtre_bar = ctk.CTkFrame(self, corner_radius=10, border_width=0)
@@ -1480,7 +1564,7 @@ def arayuzu_baslat():
 
             self.seg_filtre = ctk.CTkSegmentedButton(
                 sol_filtre,
-                values=["Tümü", "Al", "Elek 3+", "Elek 4/4"],
+                values=["Tümü", "Al", "Güçlü (3+)", "Tam Onay"],
                 font=("Segoe UI", 12),
                 height=30,
                 border_width=0,
@@ -1657,7 +1741,7 @@ def arayuzu_baslat():
                 background=t["bg"],
                 foreground=t["text"],
                 fieldbackground=t["bg"],
-                rowheight=32,
+                rowheight=34,
                 borderwidth=0,
                 relief="flat",
                 font=("Segoe UI", 10),
@@ -1683,6 +1767,7 @@ def arayuzu_baslat():
             self.tablo.tag_configure("negatif", foreground=t["neg"])
             self.tablo.tag_configure("uyari", foreground=t["warn"])
             self.tablo.tag_configure("notr", foreground=t["muted"])
+            self.tablo.tag_configure("zebra", background=t["surface"])
 
             self.alt_sekmeler.configure(
                 fg_color=t["surface"],
@@ -1822,24 +1907,24 @@ def arayuzu_baslat():
             ic_s = f"{ozet['ic_ort']:+.3f}" if np.isfinite(ozet["ic_ort"]) else "-"
             sp_s = f"{ozet['spread_ort'] * 100:+.2f}%" if np.isfinite(ozet["spread_ort"]) else "-"
             self.kpi_ic["deger"].configure(
-                text=f"IC {ic_s} | {sp_s}",
-                text_color=t["pos"] if (np.isfinite(ozet["ic_ort"]) and ozet["ic_ort"] > 0.02) else t["text"],
+                text=f"%{ozet['basari_ort'] * 100:.0f} Kazanma",
+                text_color=t["pos"] if ozet["basari_ort"] >= 0.55 else t["text"],
             )
-            self.kpi_ic["alt"].configure(text=f"IC > 0 oranı: %{ozet['ic_pozitif_oran'] * 100:.0f} ({ozet['n_hisse']} hisse)")
+            self.kpi_ic["alt"].configure(text=f"Ortalama IC: {ic_s} • {ozet['n_hisse']} hisse")
 
             m_pct, bh_pct, fz_pct = ozet["model"] * 100, ozet["bh"] * 100, ozet["faiz"] * 100
             self.kpi_getiri["deger"].configure(
-                text=f"{m_pct:+.1f}% (B&H {bh_pct:+.1f}%)",
+                text=f"{m_pct:+.1f}%  (Al-Tut {bh_pct:+.1f}%)",
                 text_color=t["pos"] if m_pct > bh_pct else t["text"],
             )
-            self.kpi_getiri["alt"].configure(text=f"Faiz: {fz_pct:+.1f}% • B&H geçen: %{ozet['model_gecen_bh'] * 100:.0f}")
+            self.kpi_getiri["alt"].configure(text=f"Nakit Faizi: {fz_pct:+.1f}% • Geçen: %{ozet['model_gecen_bh'] * 100:.0f}")
 
             tam, guclu = ozet["tam_onay_sayisi"], ozet["guclu_aday_sayisi"]
             self.kpi_elek["deger"].configure(
                 text=f"{tam} Tam Onay • {guclu} Güçlü",
                 text_color=t["pos"] if tam > 0 else (t["warn"] if guclu > 0 else t["muted"]),
             )
-            self.kpi_elek["alt"].configure(text=f"Maruziyet: %{ozet['marz'] * 100:.0f} • Kazanma: %{ozet['basari_ort'] * 100:.0f}")
+            self.kpi_elek["alt"].configure(text=f"Piyasada Kalma: %{ozet['marz'] * 100:.0f} • Ort. İşlem: {ozet['islem_ort']:.0f}")
 
         def _sonucu_goster(self, sonuc):
             t = TEMALAR[self.tema_modu]
@@ -1875,9 +1960,9 @@ def arayuzu_baslat():
 
             if self.aktif_filtre == "Al":
                 liste = [s for s in liste if s["Sinyal"] == "Al"]
-            elif self.aktif_filtre == "Elek 3+":
+            elif self.aktif_filtre == "Güçlü (3+)":
                 liste = [s for s in liste if s.get("_elek_puan", 0) >= 3]
-            elif self.aktif_filtre == "Elek 4/4":
+            elif self.aktif_filtre == "Tam Onay":
                 liste = [s for s in liste if s.get("_elek_puan", 0) == 4]
 
             if arama:
@@ -1888,8 +1973,8 @@ def arayuzu_baslat():
 
             sutun = self.siralama_sutun
             def _anahtar(s):
-                if sutun == "Elek":
-                    return (s.get("_elek_puan", 0), s.get("Fark (%)", -999))
+                if sutun == "Güven":
+                    return (s.get("_elek_puan", 0), s.get("Beklenen (%)", -999))
                 val = s.get(sutun, "")
                 if isinstance(val, (int, float, np.floating)):
                     if np.isnan(val):
@@ -1906,7 +1991,7 @@ def arayuzu_baslat():
             dogrulandi = bool(self.son_sonuc["ozet"] and self.son_sonuc["ozet"]["dogrulandi"])
             nan = lambda x, f: "-" if pd.isna(x) else f.format(x)
 
-            for s in liste:
+            for idx, s in enumerate(liste):
                 puan = s.get("_elek_puan", 0)
                 al_mi = s["Sinyal"] == "Al"
                 if al_mi and (dogrulandi or puan >= 3):
@@ -1918,31 +2003,27 @@ def arayuzu_baslat():
                 else:
                     etiket = "negatif" if not al_mi else "uyari"
 
+                satir_taglar = (etiket, "zebra") if idx % 2 == 1 else (etiket,)
                 self.tablo.insert(
                     "",
                     "end",
                     iid=s["Hisse"],
-                    tags=(etiket,),
+                    tags=satir_taglar,
                     values=(
                         s["Hisse"],
-                        s["Son Veri"],
                         f"{s['Fiyat']:.2f}",
                         f"{s['Beklenen (%)']:+.2f}%",
-                        f"{s['Fark (%)']:+.2f}%",
                         f"{s['Hedef']:.2f}",
                         f"{s['Stop']:.2f}",
                         f"{s['R/R']:.2f}x",
-                        f"{s['Model (%)']:+.1f}%",
-                        f"{s['B&H (%)']:+.1f}%",
-                        f"{s['Faiz (%)']:+.1f}%",
-                        f"{s['Maruziyet (%)']:.0f}%",
+                        f"%{s['Başarı (%)']:.0f}",
+                        f"{s['Strateji (%)']:+.1f}%",
+                        f"{s['Al-Tut (%)']:+.1f}%",
                         nan(s.get("Net Marj (%)"), "{:+.1f}%"),
-                        nan(s["IC"], "{:+.3f}"),
-                        nan(s["Spread (%)"], "{:+.2f}%"),
-                        nan(s["Perm. p"], "{:.3f}"),
                         s["Haber"],
+                        s["Algoritma"],
                         s["Sinyal"],
-                        s["Elek"],
+                        s["Güven"],
                         s["Not"],
                     ),
                 )
@@ -1972,17 +2053,30 @@ def arayuzu_baslat():
                 if np.isfinite(nm) and np.isfinite(fm)
                 else (f"Net Marj %{nm:.1f} ({fin.get('donem', '-')})" if np.isfinite(nm) else "Finansal veri yok")
             )
+            ic_s = f"{s['_ic']:+.3f}" if np.isfinite(s.get("_ic", np.nan)) else "-"
+            sp_s = f"{s['_spread_pct']:+.2f}%" if np.isfinite(s.get("_spread_pct", np.nan)) else "-"
+            pp_s = f"{s['_perm_p']:.3f}" if np.isfinite(s.get("_perm_p", np.nan)) else "-"
+
+            neden_metni = (
+                f"{kod} için son veriye ({s['_son_veri']}) göre 10 iş gününde {s['Beklenen (%)']:+.2f}% getiri bekleniyor "
+                f"(Hedef: {s['Hedef']:.2f} TL, Stop: {s['Stop']:.2f} TL / %{s['_stop_risk_pct']:.1f} risk). "
+                f"Bu hissede iç doğrulamada en başarılı olan {s['Algoritma']} algoritması seçildi; "
+                f"geçmiş testlerde işlemlerin %{s['Başarı (%)']:.0f}'ında kâr elde edildi ve güncel haber algısı {s['Haber']}."
+            )
+
             satirlar = [
-                f"{kod} ({sirket}) - İşlem Planı ve Quant Karnesi",
-                "-" * 60,
-                f"Son Kapanış : {s['Fiyat']:.2f} TL ({s['Son Veri']}) | Ort. Hacim: {s['_hacim_m']:.1f} M TL/gün",
-                f"Beklenen    : {s['Beklenen (%)']:+.2f}% (Ortalamadan Fark: {s['Fark (%)']:+.2f}%)",
-                f"Hedef / Stop: {s['Hedef']:.2f} TL / {s['Stop']:.2f} TL | R/R: {s['R/R']:.2f}x",
+                f"{kod} ({sirket}) - Özet ve İşlem Planı",
+                "-" * 65,
+                neden_metni,
+                "",
+                f"Son Fiyat   : {s['Fiyat']:.2f} TL ({s['_son_veri']}) | Ort. Hacim: {s['_hacim_m']:.1f} M TL/gün",
+                f"Hedef / Stop: {s['Hedef']:.2f} TL / {s['Stop']:.2f} TL (Risk %{s['_stop_risk_pct']:.1f}) | R/R: {s['R/R']:.2f}x",
                 f"Teknik      : RSI(14) {s['_son_rsi']:.1f} | ATR(14) {s['_atr']:.2f} TL | Volatilite %{s['_son_vol']:.1f}",
                 f"Temel       : {fin_ozet}",
-                f"OOS Test    : Model {s['Model (%)']:+.1f}% | B&H {s['B&H (%)']:+.1f}% | Kazanma %{s['_basari']*100:.0f}",
+                f"OOS Test    : Strateji {s['Strateji (%)']:+.1f}% | Al-Tut {s['Al-Tut (%)']:+.1f}% | Faiz {s['_faiz']*100:+.1f}% | Maruziyet %{s['_marz']*100:.0f}",
+                f"İstatistik  : IC {ic_s} | Al-Alma Farkı {sp_s} | Şans Testi (p) {pp_s}",
                 "",
-                f"Quant Elek ({s['Elek']}):",
+                f"4 Aşamalı Güven Karnesi ({s['Güven']}):",
             ]
             for adim_ad, gecti, aciklama in s.get("_elek_adimlar", []):
                 durum = "GEÇTİ" if gecti else "KALDI"
@@ -2037,8 +2131,8 @@ def arayuzu_baslat():
             o_m = s.get("_oos_model_egri", [])
             o_b = s.get("_oos_bh_egri", [])
             if o_t and o_m:
-                ax2.plot(o_t, o_m, color=t["pos"], linewidth=1.6, label=f"Model ({s['Model (%)']:+.1f}%)")
-                ax2.plot(o_t, o_b, color=t["muted"], linewidth=1.3, linestyle="-", label=f"B&H ({s['B&H (%)']:+.1f}%)")
+                ax2.plot(o_t, o_m, color=t["pos"], linewidth=1.6, label=f"{s['Algoritma']} ({s['Strateji (%)']:+.1f}%)")
+                ax2.plot(o_t, o_b, color=t["muted"], linewidth=1.3, linestyle="-", label=f"Al-Tut ({s['Al-Tut (%)']:+.1f}%)")
                 ax2.axhline(0.0, color=t["surface_alt"], linewidth=0.8)
                 ax2.set_title(f"{s['Hisse']} Out-of-Sample Getiri (%)", color=t["text"], fontsize=10, fontweight="bold", pad=6)
                 ax2.xaxis.set_major_formatter(mdates.DateFormatter("%m-%y"))

@@ -1,31 +1,7 @@
-# Her satır: KOD,Şirket Adı   (şirket adı haber aramasında kullanılır)
+# Her satır: KOD,Şirket Adı
 AKBNK,Akbank
 ALARK,Alarko Holding
 ASELS,Aselsan
 ASTOR,Astor Enerji
 BIMAS,BİM Mağazalar
 BRSAN,Borusan Mannesmann
-CWENE,CW Enerji
-ENKAI,Enka İnşaat
-EREGL,Ereğli Demir Çelik
-FROTO,Ford Otosan
-GARAN,Garanti BBVA
-GUBRF,Gübre Fabrikaları
-HEKTS,Hektaş
-ISCTR,İş Bankası
-KCHOL,Koç Holding
-KONTR,Kontrolmatik
-KRDMD,Kardemir
-MIATK,Mia Teknoloji
-ODAS,Odaş Elektrik
-PETKM,Petkim
-PGSUS,Pegasus
-SAHOL,Sabancı Holding
-SASA,Sasa Polyester
-SISE,Şişecam
-TCELL,Turkcell
-THYAO,Türk Hava Yolları
-TOASO,Tofaş
-TUPRS,Tüpraş
-YKBNK,Yapı Kredi
-ENERY,Enerya Enerji
